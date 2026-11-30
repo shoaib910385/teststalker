@@ -12,7 +12,6 @@ use std::{
 };
 
 static START: OnceLock<Instant> = OnceLock::new();
-// Latest round-trip time to Telegram, measured with a raw Ping RPC.
 static PING: AtomicU64 = AtomicU64::new(0);
 
 const IMG: &str = "assets/IMG_20261104_014431_321.jpg";
@@ -28,10 +27,6 @@ fn uptime() -> String {
     format!("{}d {}h {}m {}s", s / 86400, s % 86400 / 3600, s % 3600 / 60, s % 60)
 }
 
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
 fn emo(id: i64, ch: &str) -> String {
     format!("<tg-emoji emoji-id=\"{id}\">{ch}</tg-emoji>")
 }
@@ -43,28 +38,24 @@ async fn measure(c: &Client) {
     }
 }
 
-// ---------- /start and /rstart caption ----------
-
 fn welcome_text(lang: Lang) -> String {
-    let title_emoji = emo(5222108309795908493, "✨");
+    let title = emo(5222108309795908493, "✨");
     let bolt = emo(5219943216781995020, "⚡️");
     let heart = emo(5321376647662828540, "❤️");
     let star = emo(5321485469249198987, "⭐️");
     match lang {
         Lang::En => format!(
-            "{title_emoji} <b>Welcome!</b>\n\
+            "{title} <b>Welcome!</b>\n\
              <blockquote>{bolt} <b>Buy Stars, Premium, and Telegram balance with just a few clicks!</b> {heart}\n\n\
              {star} <b>11,630,500 Stars have been purchased through our service (~$197,340).</b></blockquote>"
         ),
         Lang::Ru => format!(
-            "{title_emoji} <b>Добро пожаловать!</b>\n\
+            "{title} <b>Добро пожаловать!</b>\n\
              <blockquote>{bolt} <b>Покупайте Stars, Premium и баланс Telegram всего в несколько кликов!</b> {heart}\n\n\
              {star} <b>Через наш сервис куплено 11 630 500 Stars (~$197 340).</b></blockquote>"
         ),
     }
 }
-
-// ---------- buttons ----------
 
 fn welcome_kb(lang: Lang) -> reply_markup::Inline {
     let (buy, prem, ton, nfts, hist, funds, supp) = match lang {
@@ -80,11 +71,10 @@ fn welcome_kb(lang: Lang) -> reply_markup::Inline {
     ])
 }
 
-// ---------- handler ----------
-
 async fn send_welcome(c: &Client, m: &grammers_client::types::Message, lang: Lang) -> Result<()> {
+    let photo = c.upload_file(IMG).await?;
     let input = InputMessage::html(welcome_text(lang))
-        .photo(c.upload_file(IMG).await?)
+        .photo(photo)
         .reply_markup(&welcome_kb(lang));
     m.respond(input).await?;
     Ok(())
@@ -99,7 +89,6 @@ async fn handle(c: Client, update: Update) -> Result<()> {
             } else if text.starts_with("/rstart") {
                 send_welcome(&c, &m, Lang::Ru).await?;
             } else if text.starts_with("/ping") {
-                // One send, using the cached RTT: no extra round trip before replying.
                 let ms = PING.load(Ordering::Relaxed);
                 m.respond(InputMessage::html(format!(
                     "🏓 <b>Pong!</b>\n⚡ Latency: <code>{} ms</code>\n⏱ Uptime: <code>{}</code>",
@@ -110,10 +99,7 @@ async fn handle(c: Client, update: Update) -> Result<()> {
             }
         }
         Update::CallbackQuery(q) => {
-            let data = q.data().to_vec();
             q.answer().send().await?;
-            let _ = c; // client kept for future handlers
-            let _ = data;
         }
         _ => {}
     }
@@ -138,7 +124,6 @@ async fn main() -> Result<()> {
 
     measure(&client).await;
 
-    // Refresh the RTT every 2s so /ping answers instantly from the cache.
     let pc = client.clone();
     tokio::spawn(async move {
         loop {
