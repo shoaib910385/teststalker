@@ -66,56 +66,25 @@ fn welcome_text(lang: Lang) -> String {
 
 // ---------- buttons ----------
 
-// Inline button with optional style (success = green) and custom emoji icon.
-// Built as a raw TL object so style/icon can be set.
-fn btn(text: &str, data: &str, icon: i64, success: bool) -> tl::enums::KeyboardButton {
-    tl::enums::KeyboardButton::Callback(tl::types::KeyboardButtonCallback {
-        requires_password: false,
-        style: if success {
-            Some(tl::enums::KeyboardButtonStyle::Style(tl::types::KeyboardButtonStyle {
-                bg_primary: false,
-                bg_danger: false,
-                bg_success: true,
-                icon: Some(icon),
-            }))
-        } else {
-            Some(tl::enums::KeyboardButtonStyle::Style(tl::types::KeyboardButtonStyle {
-                bg_primary: false,
-                bg_danger: false,
-                bg_success: false,
-                icon: Some(icon),
-            }))
-        },
-        text: text.to_string(),
-        data: data.as_bytes().to_vec(),
-    })
-}
-
 fn welcome_kb(lang: Lang) -> reply_markup::Inline {
     let (buy, prem, ton, nfts, hist, funds, supp) = match lang {
         Lang::En => ("Buy Stars", "Premium", "Ton", "NFTs", "History", "Funds", "Support"),
         Lang::Ru => ("Купить Stars", "Premium", "Ton", "NFTs", "История", "Средства", "Поддержка"),
     };
     reply_markup::inline(vec![
-        vec![btn(buy, "buy", 5321485469249198987, true)],
-        vec![btn(prem, "premium", 5983399041197675256, false)],
-        vec![
-            btn(ton, "ton", 5359839518612564329, false),
-            btn(nfts, "nfts", 6030561664758191905, false),
-        ],
-        vec![btn(hist, "history", 6021708083598727674, false)],
-        vec![
-            btn(funds, "funds", 5258204546391351475, false),
-            btn(supp, "support", 5260535596941582167, false),
-        ],
+        vec![button::inline(buy, "buy")],
+        vec![button::inline(prem, "premium")],
+        vec![button::inline(ton, "ton"), button::inline(nfts, "nfts")],
+        vec![button::inline(hist, "history")],
+        vec![button::inline(funds, "funds"), button::inline(supp, "support")],
     ])
 }
 
 // ---------- handler ----------
 
-async fn send_welcome(m: &grammers_client::types::Message, lang: Lang) -> Result<()> {
+async fn send_welcome(c: &Client, m: &grammers_client::types::Message, lang: Lang) -> Result<()> {
     let input = InputMessage::html(welcome_text(lang))
-        .photo(m.client().upload_file(IMG).await?)
+        .photo(c.upload_file(IMG).await?)
         .reply_markup(&welcome_kb(lang));
     m.respond(input).await?;
     Ok(())
@@ -126,9 +95,9 @@ async fn handle(c: Client, update: Update) -> Result<()> {
         Update::NewMessage(m) if !m.outgoing() => {
             let text = m.text();
             if text.starts_with("/start") {
-                send_welcome(&m, Lang::En).await?;
+                send_welcome(&c, &m, Lang::En).await?;
             } else if text.starts_with("/rstart") {
-                send_welcome(&m, Lang::Ru).await?;
+                send_welcome(&c, &m, Lang::Ru).await?;
             } else if text.starts_with("/ping") {
                 // One send, using the cached RTT: no extra round trip before replying.
                 let ms = PING.load(Ordering::Relaxed);
