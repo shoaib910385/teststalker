@@ -12,7 +12,16 @@ use std::{
 };
 
 static START: OnceLock<Instant> = OnceLock::new();
+// Latest round-trip time to Telegram, measured with a raw Ping RPC.
 static PING: AtomicU64 = AtomicU64::new(0);
+
+const IMG: &str = "assets/IMG_20261104_014431_321.jpg";
+
+#[derive(Clone, Copy)]
+enum Lang {
+    En,
+    Ru,
+}
 
 fn uptime() -> String {
     let s = START.get().unwrap().elapsed().as_secs();
@@ -23,6 +32,10 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+fn emo(id: i64, ch: &str) -> String {
+    format!("<tg-emoji emoji-id=\"{id}\">{ch}</tg-emoji>")
+}
+
 async fn measure(c: &Client) {
     let t = Instant::now();
     if c.invoke(&tl::functions::Ping { ping_id: 0 }).await.is_ok() {
@@ -30,49 +43,96 @@ async fn measure(c: &Client) {
     }
 }
 
-fn home_text(id: i64, name: &str) -> String {
-    format!(
-        "Hey <a href=\"tg://user?id={}\">{}</a>\nHow are you?\n\n\
-         This bot is made by <b>Stalker</b>\n\
-         ⚡ Reply speed: <code>{} ms</code>\n\
-         ⏱ Uptime: <code>{}</code>",
-        id,
-        esc(name),
-        PING.load(Ordering::Relaxed),
-        uptime()
-    )
+// ---------- /start and /rstart caption ----------
+
+fn welcome_text(lang: Lang) -> String {
+    let title_emoji = emo(5222108309795908493, "✨");
+    let bolt = emo(5219943216781995020, "⚡️");
+    let heart = emo(5321376647662828540, "❤️");
+    let star = emo(5321485469249198987, "⭐️");
+    match lang {
+        Lang::En => format!(
+            "{title_emoji} <b>Welcome!</b>\n\
+             <blockquote>{bolt} <b>Buy Stars, Premium, and Telegram balance with just a few clicks!</b> {heart}\n\n\
+             {star} <b>11,630,500 Stars have been purchased through our service (~$197,340).</b></blockquote>"
+        ),
+        Lang::Ru => format!(
+            "{title_emoji} <b>Добро пожаловать!</b>\n\
+             <blockquote>{bolt} <b>Покупайте Stars, Premium и баланс Telegram всего в несколько кликов!</b> {heart}\n\n\
+             {star} <b>Через наш сервис куплено 11 630 500 Stars (~$197 340).</b></blockquote>"
+        ),
+    }
 }
 
-fn home_kb() -> reply_markup::Inline {
-    reply_markup::inline(vec![vec![button::inline("Menu", "menu")]])
+// ---------- buttons ----------
+
+// Inline button with optional style (success = green) and custom emoji icon.
+// Built as a raw TL object so style/icon can be set.
+fn btn(text: &str, data: &str, icon: i64, success: bool) -> tl::enums::KeyboardButton {
+    tl::enums::KeyboardButton::Callback(tl::types::KeyboardButtonCallback {
+        requires_password: false,
+        style: if success {
+            Some(tl::enums::KeyboardButtonStyle::Style(tl::types::KeyboardButtonStyle {
+                bg_primary: false,
+                bg_danger: false,
+                bg_success: true,
+                icon: Some(icon),
+            }))
+        } else {
+            Some(tl::enums::KeyboardButtonStyle::Style(tl::types::KeyboardButtonStyle {
+                bg_primary: false,
+                bg_danger: false,
+                bg_success: false,
+                icon: Some(icon),
+            }))
+        },
+        text: text.to_string(),
+        data: data.as_bytes().to_vec(),
+    })
 }
 
-fn menu_kb() -> reply_markup::Inline {
+fn welcome_kb(lang: Lang) -> reply_markup::Inline {
+    let (buy, prem, ton, nfts, hist, funds, supp) = match lang {
+        Lang::En => ("Buy Stars", "Premium", "Ton", "NFTs", "History", "Funds", "Support"),
+        Lang::Ru => ("Купить Stars", "Premium", "Ton", "NFTs", "История", "Средства", "Поддержка"),
+    };
     reply_markup::inline(vec![
+        vec![btn(buy, "buy", 5321485469249198987, true)],
+        vec![btn(prem, "premium", 5983399041197675256, false)],
         vec![
-            button::inline("Button 1", "b1"),
-            button::inline("Button 2", "b2"),
+            btn(ton, "ton", 5359839518612564329, false),
+            btn(nfts, "nfts", 6030561664758191905, false),
         ],
-        vec![button::inline("⬅️ Back", "home")],
+        vec![btn(hist, "history", 6021708083598727674, false)],
+        vec![
+            btn(funds, "funds", 5258204546391351475, false),
+            btn(supp, "support", 5260535596941582167, false),
+        ],
     ])
 }
 
-async fn handle(_c: Client, update: Update) -> Result<()> {
+// ---------- handler ----------
+
+async fn send_welcome(m: &grammers_client::types::Message, lang: Lang) -> Result<()> {
+    let input = InputMessage::html(welcome_text(lang))
+        .photo(m.client().upload_file(IMG).await?)
+        .reply_markup(&welcome_kb(lang));
+    m.respond(input).await?;
+    Ok(())
+}
+
+async fn handle(c: Client, update: Update) -> Result<()> {
     match update {
         Update::NewMessage(m) if !m.outgoing() => {
             let text = m.text();
             if text.starts_with("/start") {
-                if let Some(u) = m.sender() {
-                    m.respond(
-                        InputMessage::html(home_text(u.id(), u.name())).reply_markup(&home_kb()),
-                    )
-                    .await?;
-                }
+                send_welcome(&m, Lang::En).await?;
+            } else if text.starts_with("/rstart") {
+                send_welcome(&m, Lang::Ru).await?;
             } else if text.starts_with("/ping") {
-                let t = Instant::now();
-                let sent = m.respond(InputMessage::html("🏓 <b>Pong!</b>")).await?;
-                let ms = t.elapsed().as_millis();
-                sent.edit(InputMessage::html(format!(
+                // One send, using the cached RTT: no extra round trip before replying.
+                let ms = PING.load(Ordering::Relaxed);
+                m.respond(InputMessage::html(format!(
                     "🏓 <b>Pong!</b>\n⚡ Latency: <code>{} ms</code>\n⏱ Uptime: <code>{}</code>",
                     ms,
                     uptime()
@@ -82,16 +142,9 @@ async fn handle(_c: Client, update: Update) -> Result<()> {
         }
         Update::CallbackQuery(q) => {
             let data = q.data().to_vec();
-            q.answer().send().await?; // answer first = instant button feedback
-            let msg = q.load_message().await?;
-            let u = q.sender();
-            let (text, kb) = match data.as_slice() {
-                b"menu" => ("Choose a button".to_string(), menu_kb()),
-                b"b1" => ("You pressed Button 1".to_string(), menu_kb()),
-                b"b2" => ("You pressed Button 2".to_string(), menu_kb()),
-                _ => (home_text(u.id(), u.name()), home_kb()),
-            };
-            msg.edit(InputMessage::html(text).reply_markup(&kb)).await?;
+            q.answer().send().await?;
+            let _ = c; // client kept for future handlers
+            let _ = data;
         }
         _ => {}
     }
@@ -103,7 +156,7 @@ async fn main() -> Result<()> {
     START.set(Instant::now()).ok();
 
     let client = Client::connect(Config {
-        session: Session::new(), // in-memory, Heroku disk is ephemeral
+        session: Session::new(),
         api_id: env::var("API_ID")?.parse()?,
         api_hash: env::var("API_HASH")?,
         params: Default::default(),
@@ -116,11 +169,11 @@ async fn main() -> Result<()> {
 
     measure(&client).await;
 
-    // background ping: keeps the socket warm and the cached value fresh
+    // Refresh the RTT every 2s so /ping answers instantly from the cache.
     let pc = client.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
             measure(&pc).await;
         }
     });
