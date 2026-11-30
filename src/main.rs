@@ -1,8 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use grammers_client::{
-    client::UpdatesConfiguration,
     message::InputMessage,
-    sender::SenderPool,
+    sender::{SenderPool, UpdatesConfiguration},
     session::storages::MemorySession,
     tl,
     update::Update,
@@ -74,8 +73,8 @@ fn start_caption(russian: bool) -> String {
 }
 
 fn start_keyboard() -> String {
-    // Bot API supports one style per button. Use `success` for Buy Stars;
-    // the other buttons intentionally omit the style field.
+    // Telegram supports one style per button. Buy Stars uses the success style;
+    // the remaining buttons intentionally omit style.
     serde_json::json!({
         "inline_keyboard": [
             [{
@@ -161,17 +160,20 @@ async fn handle(
     match update {
         Update::NewMessage(message) if !message.outgoing() => {
             let command = message.text().split_whitespace().next().unwrap_or("");
+
             if command == "/start" || command.starts_with("/start@") {
-                let chat_id = message.peer_id().bot_api_dialog_id();
-                send_start(&http, &bot_token, chat_id, false).await?;
+                if let Some(chat_id) = message.peer_id().bot_api_dialog_id() {
+                    send_start(&http, &bot_token, chat_id, false).await?;
+                }
             } else if command == "/rstart" || command.starts_with("/rstart@") {
-                let chat_id = message.peer_id().bot_api_dialog_id();
-                send_start(&http, &bot_token, chat_id, true).await?;
+                if let Some(chat_id) = message.peer_id().bot_api_dialog_id() {
+                    send_start(&http, &bot_token, chat_id, true).await?;
+                }
             } else if command == "/ping" || command.starts_with("/ping@") {
                 measure_mtproto(&client).await;
                 let latency = PING_MS.load(Ordering::Relaxed);
                 message
-                    .respond(InputMessage::html(format!(
+                    .respond(InputMessage::new().html(format!(
                         "🏓 <b>Pong!</b>\n⚡ MTProto API RTT: <code>{latency} ms</code>\n⏱ Uptime: <code>{}</code>",
                         uptime()
                     )))
@@ -203,7 +205,7 @@ async fn main() -> Result<()> {
         .tcp_keepalive(Duration::from_secs(30))
         .build()?;
 
-    // Grammers 0.12 uses a Session-backed SenderPool, not Client::connect(Config).
+    // Grammers 0.12 builds its client around a SenderPool.
     let session = Arc::new(MemorySession::default());
     let pool = SenderPool::new(Arc::clone(&session), api_id);
     let client = Client::new(pool.handle);
@@ -214,18 +216,13 @@ async fn main() -> Result<()> {
     }
 
     let mut updates = client
-        .stream_updates(
-            pool.updates,
-            UpdatesConfiguration {
-                catch_up: true,
-                ..Default::default()
-            },
-        )
-        .await?;
+        .stream_updates(pool.updates, UpdatesConfiguration { catch_up: true })
+        .await
+        .map_err(|error| anyhow!("failed to start Grammers update stream: {error}"))?;
 
     measure_mtproto(&client).await;
 
-    // Keep the connection warm without the old 5-second request loop.
+    // Keep the connection warm and refresh the measured MTProto RTT periodically.
     let ping_client = client.clone();
     tokio::spawn(async move {
         loop {
@@ -238,11 +235,11 @@ async fn main() -> Result<()> {
 
     loop {
         let update = updates.next().await?;
-        let c = client.clone();
-        let h = http.clone();
+        let client = client.clone();
+        let http = http.clone();
         let token = bot_token.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle(c, h, token, update).await {
+            if let Err(error) = handle(client, http, token, update).await {
                 eprintln!("update handler error: {error:#}");
             }
         });
