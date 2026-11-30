@@ -1,105 +1,169 @@
-use anyhow::Result;
-use grammers_client::{button, reply_markup, Client, Config, InputMessage, Update};
+use anyhow::{anyhow, Context, Result};
+use grammers_client::{Client, Config, InputMessage, Update};
+use grammers_client::grammers_tl_types as tl;
 use grammers_session::Session;
-use grammers_tl_types as tl;
-use std::{
-    env,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        OnceLock,
-    },
-    time::{Duration, Instant},
-};
+use reqwest::multipart::{Form, Part};
+use std::{env, fs, sync::atomic::{AtomicU64, Ordering}, sync::OnceLock, time::{Duration, Instant}};
 
 static START: OnceLock<Instant> = OnceLock::new();
-static PING: AtomicU64 = AtomicU64::new(0);
+static PING_MS: AtomicU64 = AtomicU64::new(0);
+static PING_ID: AtomicU64 = AtomicU64::new(1);
 
-const IMG: &str = "assets/IMG_20261104_014431_321.jpg";
-
-#[derive(Clone, Copy)]
-enum Lang {
-    En,
-    Ru,
-}
+const START_IMAGE: &str = "assets/IMG_20261104_014431_321.jpg";
 
 fn uptime() -> String {
-    let s = START.get().unwrap().elapsed().as_secs();
-    format!("{}d {}h {}m {}s", s / 86400, s % 86400 / 3600, s % 3600 / 60, s % 60)
+    let seconds = START.get().map(|s| s.elapsed().as_secs()).unwrap_or(0);
+    format!(
+        "{}d {}h {}m {}s",
+        seconds / 86_400,
+        seconds % 86_400 / 3_600,
+        seconds % 3_600 / 60,
+        seconds % 60
+    )
 }
 
-fn emo(id: i64, ch: &str) -> String {
-    format!("<tg-emoji emoji-id=\"{id}\">{ch}</tg-emoji>")
-}
-
-async fn measure(c: &Client) {
-    let t = Instant::now();
-    if c.invoke(&tl::functions::Ping { ping_id: 0 }).await.is_ok() {
-        PING.store(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+async fn measure_mtproto(client: &Client) {
+    let started = Instant::now();
+    let ping_id = PING_ID.fetch_add(1, Ordering::Relaxed) as i64;
+    if client.invoke(&tl::functions::Ping { ping_id }).await.is_ok() {
+        PING_MS.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 }
 
-fn welcome_text(lang: Lang) -> String {
-    let title = emo(5222108309795908493, "✨");
-    let bolt = emo(5219943216781995020, "⚡️");
-    let heart = emo(5321376647662828540, "❤️");
-    let star = emo(5321485469249198987, "⭐️");
-    match lang {
-        Lang::En => format!(
-            "{title} <b>Welcome!</b>\n\
-             <blockquote>{bolt} <b>Buy Stars, Premium, and Telegram balance with just a few clicks!</b> {heart}\n\n\
-             {star} <b>11,630,500 Stars have been purchased through our service (~$197,340).</b></blockquote>"
-        ),
-        Lang::Ru => format!(
-            "{title} <b>Добро пожаловать!</b>\n\
-             <blockquote>{bolt} <b>Покупайте Stars, Premium и баланс Telegram всего в несколько кликов!</b> {heart}\n\n\
-             {star} <b>Через наш сервис куплено 11 630 500 Stars (~$197 340).</b></blockquote>"
-        ),
+fn custom_emoji(id: &str, fallback: &str) -> String {
+    format!("<tg-emoji emoji-id=\"{id}\">{fallback}</tg-emoji>")
+}
+
+fn start_caption(russian: bool) -> String {
+    let sparkle = custom_emoji("5222108309795908493", "✨");
+    let lightning = custom_emoji("5219943216781995020", "⚡");
+    let heart = custom_emoji("5321376647662828540", "❤️");
+    let star = custom_emoji("5321485469249198987", "⭐️");
+
+    if russian {
+        format!(
+            "{sparkle} <b>Добро пожаловать!</b>\n\n\
+             {lightning} Покупайте Stars, Premium и баланс Telegram всего за несколько кликов! {heart}\n\n\
+             <blockquote><b>{star} 11,630,500 Stars уже куплено через наш сервис (~$197,340).</b></blockquote>"
+        )
+    } else {
+        format!(
+            "{sparkle} <b>Welcome!</b>\n\n\
+             {lightning} Buy Stars, Premium, and Telegram balance with just a few clicks! {heart}\n\n\
+             <blockquote><b>{star} 11,630,500 Stars have been purchased through our service (~$197,340).</b></blockquote>"
+        )
     }
 }
 
-fn welcome_kb(lang: Lang) -> reply_markup::Inline {
-    let (buy, prem, ton, nfts, hist, funds, supp) = match lang {
-        Lang::En => ("Buy Stars", "Premium", "Ton", "NFTs", "History", "Funds", "Support"),
-        Lang::Ru => ("Купить Stars", "Premium", "Ton", "NFTs", "История", "Средства", "Поддержка"),
-    };
-    reply_markup::inline(vec![
-        vec![button::inline(buy, "buy")],
-        vec![button::inline(prem, "premium")],
-        vec![button::inline(ton, "ton"), button::inline(nfts, "nfts")],
-        vec![button::inline(hist, "history")],
-        vec![button::inline(funds, "funds"), button::inline(supp, "support")],
-    ])
+fn start_keyboard() -> String {
+    // Telegram accepts one style per button. Buy Stars uses `success` (green).
+    // The remaining buttons intentionally have no style field.
+    serde_json::json!({
+        "inline_keyboard": [
+            [{
+                "text": "Buy Stars",
+                "callback_data": "buy_stars",
+                "icon_custom_emoji_id": "5321485469249198987",
+                "style": "success"
+            }],
+            [{
+                "text": "Premium",
+                "callback_data": "premium",
+                "icon_custom_emoji_id": "5983399041197675256"
+            }],
+            [
+                {
+                    "text": "Ton",
+                    "callback_data": "ton",
+                    "icon_custom_emoji_id": "5359839518612564329"
+                },
+                {
+                    "text": "NFTs",
+                    "callback_data": "nfts",
+                    "icon_custom_emoji_id": "6030561664758191905"
+                }
+            ],
+            [{
+                "text": "History",
+                "callback_data": "history",
+                "icon_custom_emoji_id": "6021708083598727674"
+            }],
+            [
+                {
+                    "text": "Funds",
+                    "callback_data": "funds",
+                    "icon_custom_emoji_id": "5258204546391351475"
+                },
+                {
+                    "text": "Support",
+                    "callback_data": "support",
+                    "icon_custom_emoji_id": "5260535596941582167"
+                }
+            ]
+        ]
+    }).to_string()
 }
 
-async fn send_welcome(c: &Client, m: &grammers_client::types::Message, lang: Lang) -> Result<()> {
-    let photo = c.upload_file(IMG).await?;
-    let input = InputMessage::html(welcome_text(lang))
-        .photo(photo)
-        .reply_markup(&welcome_kb(lang));
-    m.respond(input).await?;
+async fn send_start(
+    http: &reqwest::Client,
+    bot_token: &str,
+    chat_id: i64,
+    russian: bool,
+) -> Result<()> {
+    let image = fs::read(START_IMAGE)
+        .with_context(|| format!("Could not read start image at `{START_IMAGE}`"))?;
+
+    let photo = Part::bytes(image)
+        .file_name("start.jpg")
+        .mime_str("image/jpeg")?;
+
+    let form = Form::new()
+        .text("chat_id", chat_id.to_string())
+        .text("caption", start_caption(russian))
+        .text("parse_mode", "HTML")
+        .text("reply_markup", start_keyboard())
+        .part("photo", photo);
+
+    let url = format!("https://api.telegram.org/bot{bot_token}/sendPhoto");
+    let response = http.post(url).multipart(form).send().await?;
+    let status = response.status();
+    let body = response.text().await?;
+
+    if !status.is_success() || !body.contains("\"ok\":true") {
+        return Err(anyhow!("Telegram Bot API sendPhoto failed ({status}): {body}"));
+    }
     Ok(())
 }
 
-async fn handle(c: Client, update: Update) -> Result<()> {
+async fn handle(
+    client: Client,
+    http: reqwest::Client,
+    bot_token: String,
+    update: Update,
+) -> Result<()> {
     match update {
-        Update::NewMessage(m) if !m.outgoing() => {
-            let text = m.text();
-            if text.starts_with("/start") {
-                send_welcome(&c, &m, Lang::En).await?;
-            } else if text.starts_with("/rstart") {
-                send_welcome(&c, &m, Lang::Ru).await?;
-            } else if text.starts_with("/ping") {
-                let ms = PING.load(Ordering::Relaxed);
-                m.respond(InputMessage::html(format!(
-                    "🏓 <b>Pong!</b>\n⚡ Latency: <code>{} ms</code>\n⏱ Uptime: <code>{}</code>",
-                    ms,
+        Update::NewMessage(message) if !message.outgoing() => {
+            let command = message.text().split_whitespace().next().unwrap_or("");
+            if command == "/start" || command.starts_with("/start@") {
+                if let Some(user) = message.sender() {
+                    send_start(&http, &bot_token, user.id(), false).await?;
+                }
+            } else if command == "/rstart" || command.starts_with("/rstart@") {
+                if let Some(user) = message.sender() {
+                    send_start(&http, &bot_token, user.id(), true).await?;
+                }
+            } else if command == "/ping" || command.starts_with("/ping@") {
+                measure_mtproto(&client).await;
+                let latency = PING_MS.load(Ordering::Relaxed);
+                message.respond(InputMessage::html(format!(
+                    "🏓 <b>Pong!</b>\n⚡ MTProto API RTT: <code>{latency} ms</code>\n⏱ Uptime: <code>{}</code>",
                     uptime()
-                )))
-                .await?;
+                ))).await?;
             }
         }
-        Update::CallbackQuery(q) => {
-            q.answer().send().await?;
+        Update::CallbackQuery(query) => {
+            // Answer immediately so Telegram stops showing the loading spinner.
+            query.answer().send().await?;
         }
         _ => {}
     }
@@ -110,36 +174,44 @@ async fn handle(c: Client, update: Update) -> Result<()> {
 async fn main() -> Result<()> {
     START.set(Instant::now()).ok();
 
+    let bot_token = env::var("BOT_TOKEN").context("BOT_TOKEN is missing")?;
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(4)
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()?;
+
     let client = Client::connect(Config {
         session: Session::new(),
         api_id: env::var("API_ID")?.parse()?,
         api_hash: env::var("API_HASH")?,
         params: Default::default(),
-    })
-    .await?;
+    }).await?;
 
     if !client.is_authorized().await? {
-        client.bot_sign_in(&env::var("BOT_TOKEN")?).await?;
+        client.bot_sign_in(&bot_token).await?;
     }
 
-    measure(&client).await;
+    measure_mtproto(&client).await;
 
-    let pc = client.clone();
+    // A modest keep-warm interval avoids the unnecessary request every 5 seconds.
+    let ping_client = client.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            measure(&pc).await;
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            measure_mtproto(&ping_client).await;
         }
     });
 
-    println!("stalker is online");
+    println!("stalker is online (Grammers 0.12.0)");
 
     loop {
         let update = client.next_update().await?;
         let c = client.clone();
+        let h = http.clone();
+        let token = bot_token.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(c, update).await {
-                eprintln!("error: {e}");
+            if let Err(error) = handle(c, h, token, update).await {
+                eprintln!("update handler error: {error:#}");
             }
         });
     }
