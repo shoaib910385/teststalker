@@ -22,22 +22,29 @@ async fn ping_ms(c: &Client) -> u128 {
 }
 
 async fn home_text(c: &Client, id: i64, name: &str) -> String {
+    let ms = ping_ms(c).await;
     format!(
         "Hey <a href=\"tg://user?id={}\">{}</a>\nHow are you?\n\n\
          This bot is made by <b>Stalker</b>\n\
          ⚡ Reply speed: <code>{} ms</code>\n\
          ⏱ Uptime: <code>{}</code>",
-        id, esc(name), ping_ms(c).await, uptime()
+        id,
+        esc(name),
+        ms,
+        uptime()
     )
 }
 
-fn home_kb() -> tl::enums::ReplyMarkup {
+fn home_kb() -> reply_markup::Inline {
     reply_markup::inline(vec![vec![button::inline("Menu", "menu")]])
 }
 
-fn menu_kb() -> tl::enums::ReplyMarkup {
+fn menu_kb() -> reply_markup::Inline {
     reply_markup::inline(vec![
-        vec![button::inline("Button 1", "b1"), button::inline("Button 2", "b2")],
+        vec![
+            button::inline("Button 1", "b1"),
+            button::inline("Button 2", "b2"),
+        ],
         vec![button::inline("⬅️ Back", "home")],
     ])
 }
@@ -47,7 +54,8 @@ async fn handle(c: Client, update: Update) -> Result<()> {
         Update::NewMessage(m) if !m.outgoing() && m.text().starts_with("/start") => {
             if let Some(u) = m.sender() {
                 let text = home_text(&c, u.id(), u.name()).await;
-                m.respond(InputMessage::html(text).reply_markup(&home_kb())).await?;
+                m.respond(InputMessage::html(text).reply_markup(&home_kb()))
+                    .await?;
             }
         }
         Update::CallbackQuery(q) => {
@@ -85,7 +93,8 @@ async fn main() -> Result<()> {
     }
     println!("stalker is online");
 
-    while let Some(update) = client.next_update().await? {
+    loop {
+        let update = client.next_update().await?;
         let c = client.clone();
         tokio::spawn(async move {
             if let Err(e) = handle(c, update).await {
@@ -93,5 +102,4 @@ async fn main() -> Result<()> {
             }
         });
     }
-    Ok(())
 }
