@@ -2,9 +2,17 @@ use anyhow::Result;
 use grammers_client::{button, reply_markup, Client, Config, InputMessage, Update};
 use grammers_session::Session;
 use grammers_tl_types as tl;
-use std::{env, sync::OnceLock, time::Instant};
+use std::{
+    env,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
+    time::{Duration, Instant},
+};
 
 static START: OnceLock<Instant> = OnceLock::new();
+static PING: AtomicU64 = AtomicU64::new(0);
 
 fn uptime() -> String {
     let s = START.get().unwrap().elapsed().as_secs();
@@ -15,14 +23,14 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-async fn ping_ms(c: &Client) -> u128 {
+async fn measure(c: &Client) {
     let t = Instant::now();
-    let _ = c.invoke(&tl::functions::Ping { ping_id: 0 }).await;
-    t.elapsed().as_millis()
+    if c.invoke(&tl::functions::Ping { ping_id: 0 }).await.is_ok() {
+        PING.store(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
 }
 
-async fn home_text(c: &Client, id: i64, name: &str) -> String {
-    let ms = ping_ms(c).await;
+fn home_text(id: i64, name: &str) -> String {
     format!(
         "Hey <a href=\"tg://user?id={}\">{}</a>\nHow are you?\n\n\
          This bot is made by <b>Stalker</b>\n\
@@ -30,7 +38,7 @@ async fn home_text(c: &Client, id: i64, name: &str) -> String {
          ⏱ Uptime: <code>{}</code>",
         id,
         esc(name),
-        ms,
+        PING.load(Ordering::Relaxed),
         uptime()
     )
 }
@@ -49,13 +57,27 @@ fn menu_kb() -> reply_markup::Inline {
     ])
 }
 
-async fn handle(c: Client, update: Update) -> Result<()> {
+async fn handle(_c: Client, update: Update) -> Result<()> {
     match update {
-        Update::NewMessage(m) if !m.outgoing() && m.text().starts_with("/start") => {
-            if let Some(u) = m.sender() {
-                let text = home_text(&c, u.id(), u.name()).await;
-                m.respond(InputMessage::html(text).reply_markup(&home_kb()))
+        Update::NewMessage(m) if !m.outgoing() => {
+            let text = m.text();
+            if text.starts_with("/start") {
+                if let Some(u) = m.sender() {
+                    m.respond(
+                        InputMessage::html(home_text(u.id(), u.name())).reply_markup(&home_kb()),
+                    )
                     .await?;
+                }
+            } else if text.starts_with("/ping") {
+                let t = Instant::now();
+                let sent = m.respond(InputMessage::html("🏓 <b>Pong!</b>")).await?;
+                let ms = t.elapsed().as_millis();
+                sent.edit(InputMessage::html(format!(
+                    "🏓 <b>Pong!</b>\n⚡ Latency: <code>{} ms</code>\n⏱ Uptime: <code>{}</code>",
+                    ms,
+                    uptime()
+                )))
+                .await?;
             }
         }
         Update::CallbackQuery(q) => {
@@ -67,7 +89,7 @@ async fn handle(c: Client, update: Update) -> Result<()> {
                 b"menu" => ("Choose a button".to_string(), menu_kb()),
                 b"b1" => ("You pressed Button 1".to_string(), menu_kb()),
                 b"b2" => ("You pressed Button 2".to_string(), menu_kb()),
-                _ => (home_text(&c, u.id(), u.name()).await, home_kb()),
+                _ => (home_text(u.id(), u.name()), home_kb()),
             };
             msg.edit(InputMessage::html(text).reply_markup(&kb)).await?;
         }
@@ -91,6 +113,18 @@ async fn main() -> Result<()> {
     if !client.is_authorized().await? {
         client.bot_sign_in(&env::var("BOT_TOKEN")?).await?;
     }
+
+    measure(&client).await;
+
+    // background ping: keeps the socket warm and the cached value fresh
+    let pc = client.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            measure(&pc).await;
+        }
+    });
+
     println!("stalker is online");
 
     loop {
